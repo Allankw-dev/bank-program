@@ -1,7 +1,19 @@
+import getpass
 import json
 import os
+import sys
+import time
 from decimal import Decimal, InvalidOperation
 from datetime import datetime
+
+from bank_pin import hash_pin, is_valid_pin_format, needs_rehash, verify_pin
+
+MAX_ATTEMPTS = 3
+LOCK_SECONDS = 5 * 60
+
+
+def _now():
+    return time.time()
 
 
 class BankAccount:
@@ -9,7 +21,9 @@ class BankAccount:
         self.filename = filename
         self.balance = Decimal('0.00')
         self.transactions = []
-        self.pin = None
+        self.pin = None  # a salted hash (older accounts may still hold a plain-text PIN)
+        self.failed_attempts = 0
+        self.locked_until = 0.0
         self.load_data()
 
     def load_data(self):
@@ -21,52 +35,85 @@ class BankAccount:
                     self.balance = Decimal(str(data.get('balance', '0.00')))
                     self.transactions = data.get('transactions', [])
                     self.pin = data.get('pin')
+                    self.failed_attempts = int(data.get('failed_attempts', 0))
+                    self.locked_until = float(data.get('locked_until', 0.0))
             except Exception as e:
-                print(f"⚠️ Error loading data, resetting account: {e}")
+                # Keep the unreadable file instead of silently destroying the account.
+                backup = f"{self.filename}.corrupt"
+                try:
+                    os.replace(self.filename, backup)
+                    print(f"⚠️ Error loading data ({e}). The old file was kept as {backup}; starting a new account.")
+                except OSError:
+                    print(f"⚠️ Error loading data, resetting account: {e}")
                 self.balance = Decimal('0.00')
                 self.transactions = []
                 self.pin = None
+                self.failed_attempts = 0
+                self.locked_until = 0.0
                 self.save_data()
 
     def save_data(self):
-        """Save account data to file"""
+        """Save account data to file (written atomically, readable only by the owner)"""
         try:
             data = {
                 'balance': str(self.balance),
                 'transactions': self.transactions,
-                'pin': self.pin
+                'pin': self.pin,
+                'failed_attempts': self.failed_attempts,
+                'locked_until': self.locked_until
             }
-            with open(self.filename, 'w') as f:
+            tmp_name = f"{self.filename}.tmp"
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as f:
                 json.dump(data, f, indent=2)
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass  # not supported on every platform
+            os.replace(tmp_name, self.filename)
         except Exception as e:
             print(f"⚠️ Error saving data: {e}")
 
     def authenticate(self):
-        """Require user to set or enter a PIN (PyCharm-friendly)"""
+        """Require user to set or enter a PIN. The PIN is hidden while typing and never stored in plain text."""
         if self.pin is None:
             while True:
                 print("💳 No PIN set. Please create a 4-digit PIN.")
-                new_pin = input("Enter new PIN: ")
-                confirm_pin = input("Confirm PIN: ")
-                if new_pin == confirm_pin and new_pin.isdigit() and len(new_pin) == 4:
-                    self.pin = new_pin
+                new_pin = getpass.getpass("Enter new PIN: ")
+                confirm_pin = getpass.getpass("Confirm PIN: ")
+                if new_pin == confirm_pin and is_valid_pin_format(new_pin):
+                    self.pin = hash_pin(new_pin)
                     self.save_data()
                     print("✅ PIN set successfully!\n")
-                    break
-                else:
-                    print("❌ PINs do not match or invalid. Try again.")
-        else:
-            attempts = 3
-            while attempts > 0:
-                entered = input("Enter your PIN: ")
-                if entered == self.pin:
-                    print("✅ PIN verified. Welcome!\n")
                     return True
-                else:
-                    attempts -= 1
-                    print(f"❌ Incorrect PIN. {attempts} attempt(s) left.")
-            print("🚫 Too many wrong attempts. Exiting.")
-            exit()
+                print("❌ PINs do not match or invalid. Try again.")
+
+        remaining = int(self.locked_until - _now())
+        if remaining > 0:
+            minutes, seconds = divmod(remaining, 60)
+            print(f"🔒 Account locked after too many wrong attempts. Try again in {minutes}m {seconds}s.")
+            sys.exit(1)
+
+        while True:
+            entered = getpass.getpass("Enter your PIN: ")
+            if verify_pin(entered, self.pin):
+                if needs_rehash(self.pin):
+                    self.pin = hash_pin(entered)  # upgrades legacy plain-text PINs
+                self.failed_attempts = 0
+                self.locked_until = 0.0
+                self.save_data()
+                print("✅ PIN verified. Welcome!\n")
+                return True
+
+            self.failed_attempts += 1
+            if self.failed_attempts >= MAX_ATTEMPTS:
+                self.failed_attempts = 0
+                self.locked_until = _now() + LOCK_SECONDS
+                self.save_data()
+                print(f"🚫 Too many wrong attempts. Account locked for {LOCK_SECONDS // 60} minutes.")
+                sys.exit(1)
+            self.save_data()
+            print(f"❌ Incorrect PIN. {MAX_ATTEMPTS - self.failed_attempts} attempt(s) left.")
 
     def sanitize_input(self, amount_str):
         """Clean user input to remove $ or commas"""
