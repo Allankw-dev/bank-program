@@ -28,9 +28,13 @@ All account data is stored locally in a structured JSON file.
 
 ### 🔐 Security
 
-- 4-digit PIN authentication
-- 3 login attempts before exit
-- PIN stored persistently
+- 4-digit PIN authentication, entered with hidden input
+- PINs are stored as salted **scrypt** hashes, never in plain text (older plain-text accounts are upgraded automatically at the next successful login)
+- 3 wrong attempts lock the account for 5 minutes, and the lockout survives restarting the program
+- `account.json` is written atomically with owner-only permissions and is git-ignored
+- PINs are never printed or logged
+
+> **Security note:** a 4-digit PIN has only 10,000 possible values, so hashing slows an attacker down and keeps the PIN out of plain sight, but it cannot protect a leaked `account.json` from a determined offline attack. This is a learning project, not a real banking system.
 
 ### 💰 Financial Operations
 
@@ -44,7 +48,8 @@ Automatically saves:
 
 - Balance
 - Transaction history
-- PIN
+- PIN (hashed)
+- Failed-attempt counter and lockout time
 
 Uses `account.json`.
 
@@ -131,7 +136,6 @@ This makes it a strong beginner-to-intermediate portfolio project.
 
 ## 🔮 Future Improvements
 
-- 🔐 Hash PIN instead of storing plain text
 - 🖥 Add graphical user interface (Tkinter)
 - 🌐 Convert to web app (Flask/Django)
 - 📊 Add spending analytics
@@ -146,3 +150,12 @@ This project is open-source and available under the MIT License.
 Allan Kamau
 Aspiring Software Developer
 GitHub: [Allankw-dev](https://github.com/Allankw-dev)
+
+## 🧪 Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests cover PIN hashing, the plain-text-to-hash upgrade, the lockout, and check that the PIN never appears in the saved file or in the program's output.
